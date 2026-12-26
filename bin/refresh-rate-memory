@@ -1,0 +1,96 @@
+#!/bin/bash
+
+# Keep one refresh rate for AC and one for battery, for the built-in display.
+#
+#   apply     Set the rate kept for the current power source.
+#   remember  Keep the rate chosen in Omarchy's display panel, if it changed.
+#
+# Omarchy saves the panel's choice in monitors/settings. The "last" file holds
+# the rate seen there most recently, so a change of scale, or the write that
+# "apply" causes, is never mistaken for a new choice.
+
+set -euo pipefail
+
+state_home="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy"
+settings="$state_home/monitors/settings"
+state_dir="$state_home/refresh-rate"
+
+fail() {
+  echo "refresh-rate-memory: $*" >&2
+  exit 1
+}
+
+# The same signal and keys that omarchy-powerprofiles-set uses, so the rate and
+# the power profile always follow the same source.
+power_source() {
+  case $(busctl get-property org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.UPower OnBattery) in
+    "b true") echo battery ;;
+    "b false") echo ac ;;
+    *) return 1 ;;
+  esac
+}
+
+read_rate() {
+  local rate=""
+  [[ -r $1 ]] && rate=$(<"$1")
+  [[ $rate =~ ^[0-9]+([.][0-9]+)?$ ]] && printf '%s\n' "$rate"
+  return 0
+}
+
+write_rate() {
+  printf '%s\n' "$2" >"$state_dir/$1.tmp"
+  mv "$state_dir/$1.tmp" "$state_dir/$1"
+}
+
+# Hyprland reports 60 Hz as 60.001, so compare with a tolerance.
+same_rate() {
+  [[ -n $1 && -n $2 ]] && awk -v a="$1" -v b="$2" 'BEGIN { d = a - b; exit !(d < 0.05 && d > -0.05) }'
+}
+
+# The rate Omarchy has saved for the built-in display; empty if never chosen.
+panel_rate() {
+  local identity
+  [[ -r $settings ]] || return 0
+  identity=$(omarchy-hyprland-monitor-identity "$laptop")
+  awk -F'\t' -v identity="$identity" \
+    '$NF == identity && $1 ~ /@[0-9.]+$/ { sub(/.*@/, "", $1); print $1; exit }' "$settings"
+}
+
+apply() {
+  local source want live size rate
+  source=$(power_source) || fail "could not read the power source"
+  want=$(read_rate "$state_dir/$source")
+  [[ -n $want ]] || return 0
+
+  # A display that is off is left alone; the service applies again on its return.
+  read -r size live < <(hyprctl monitors -j | jq -r --arg name "$laptop" \
+    '.[] | select(.name == $name) | "\(.width)x\(.height) \(.refreshRate)"') || return 0
+
+  if ! same_rate "$live" "$want" || ! same_rate "$(panel_rate)" "$want"; then
+    omarchy-hyprland-monitor-resolution --monitor "$laptop" "$size@$want"
+  fi
+
+  rate=$(panel_rate)
+  [[ -z $rate ]] || write_rate last "$rate"
+}
+
+remember() {
+  local source rate
+  rate=$(panel_rate)
+  [[ -n $rate ]] || return 0
+  same_rate "$rate" "$(read_rate "$state_dir/last")" && return 0
+  source=$(power_source) || fail "could not read the power source"
+  write_rate "$source" "$rate"
+  write_rate last "$rate"
+}
+
+action="${1:-}"
+[[ $action == "apply" || $action == "remember" ]] || fail "usage: refresh-rate-memory apply|remember"
+
+laptop=$(omarchy-hyprland-monitor-laptop)
+[[ -n $laptop ]] || exit 0
+
+mkdir -p "$state_dir"
+exec 9>"$state_dir/.lock"
+flock 9
+"$action"
